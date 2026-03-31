@@ -12,8 +12,6 @@ export default function Layout() {
   const email = user?.email ?? "";
 
   const [welcomeModal, setWelcomeModal] = useState(null);
-
-  // Show modal as soon as sessionStorage key exists, even before user loads
   useEffect(() => {
     try {
       const raw = sessionStorage.getItem(SSO_WELCOME_MODAL_KEY);
@@ -27,7 +25,7 @@ export default function Layout() {
       const t = setTimeout(() => setWelcomeModal(null), 2500);
       return () => clearTimeout(t);
     } catch (_) {}
-  }, []); // ← run once on mount, not dependent on user
+  }, []);
 
   const handleLogout = () => {
     logout();
@@ -39,7 +37,7 @@ export default function Layout() {
       {welcomeModal && (
         <div
           className="fixed inset-0 z-[100] flex items-center justify-center bg-navy-950/95 backdrop-blur-sm p-4 cursor-pointer"
-          onClick={() => setWelcomeModal(null)} // ← click anywhere to dismiss
+          onClick={() => setWelcomeModal(null)} 
         >
           <div
             className="bg-navy-900 border-2 border-blue-500/50 rounded-2xl shadow-2xl p-10 max-w-lg w-full text-center"

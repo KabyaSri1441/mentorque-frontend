@@ -12,11 +12,4 @@ export async function me() {
   return api("GET", `/api/auth/me?_=${Date.now()}`, null, { skipAuthRedirect: true });
 }
 
-export async function getGoogleAuthUrl() {
-  const { url } = await get("/api/auth/google");
-  return url;
-}
 
-export async function disconnectGoogle() {
-  return post("/api/auth/google/disconnect");
-}

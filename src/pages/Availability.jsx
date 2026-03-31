@@ -114,7 +114,6 @@ export default function Availability() {
 
   const hasChanges = Object.keys(toggles).length > 0;
 
-  // Visible 7-day window: always today + weekOffset * 7, forward only
   const buildGridDates = () => {
     const today = new Date();
     const start = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()));
@@ -132,7 +131,7 @@ export default function Availability() {
   const gridStart = gridDates[0];
 
   const prevWeek = () => {
-    if (weekOffset === 0) return; // do not navigate into the past
+    if (weekOffset === 0) return;
     setWeekOffset((prev) => Math.max(0, prev - 1));
   };
   const nextWeek = () => {
@@ -142,7 +141,6 @@ export default function Availability() {
   const weekMin = gridDates[0] || "";
   const weekMax = gridDates[6] || "";
 
-  /** selectorDate is UTC date (YYYY-MM-DD), selectorHour is UTC hour index (0-23). */
   const isSelectorSlotDisabled =
     selectorDate !== "" && isSlotDisabled(selectorDate, selectorHour);
 

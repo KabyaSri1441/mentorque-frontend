@@ -1,17 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { useAuth } from "../context/AuthContext";
-import * as availabilityApi from "../api/availability";
-import {
-  getWeekStartStr,
-  formatDateLocal,
-  formatTimeLocal,
-  formatTimeRange,
-  slotToUTC,
-  isPastDate,
-  isPastDateTime,
-} from "../utils/time";
-
-const HOURS = Array.from({ length: 24 }, (_, i) => i);
+import { getMyAvailability, addAvailability, deleteAvailability } from "../api/availability";
+import { updateMyDescription } from "../api/users";
 
 const TIMEZONE_OPTIONS = [
   { value: "UTC", label: "GMT (GMT+0)" },
@@ -23,153 +13,92 @@ const ROLE_HEADINGS = {
   MENTOR: "Mentor Dashboard",
 };
 
+function formatDisplay(isoString, tz) {
+  try {
+    return new Date(isoString).toLocaleString("en-IN", {
+      timeZone: tz === "IST" ? "Asia/Kolkata" : "UTC",
+      dateStyle: "medium",
+      timeStyle: "short",
+    });
+  } catch {
+    return isoString;
+  }
+}
+
 export default function AvailabilityDashboard({ role = "USER" }) {
   const { user } = useAuth();
-  const [displayTimezone, setDisplayTimezone] = useState(user?.timezone || "UTC");
-  const [weekOffset, setWeekOffset] = useState(0); // 0 = today..today+6, 1 = +7..+13, etc.
-  const [data, setData] = useState({ dates: [], availability: {} });
-  const [loading, setLoading] = useState(!user); // only show loading if no user yet
+  const [displayTimezone, setDisplayTimezone] = useState("IST");
+  const [slots, setSlots] = useState([]);
+  const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [toggles, setToggles] = useState({});
   const [error, setError] = useState("");
+  const [success, setSuccess] = useState("");
 
-  const [selectorDate, setSelectorDate] = useState("");
-  const [selectorHour, setSelectorHour] = useState(0);
+  // Description state
+  const [description, setDescription] = useState("");
+  const [editingDesc, setEditingDesc] = useState(false);
+  const [savingDesc, setSavingDesc] = useState(false);
 
-  const fetchWeekly = useCallback(async () => {
+  // Form state
+  const [date, setDate] = useState("");
+  const [startTime, setStartTime] = useState("09:00");
+  const [endTime, setEndTime] = useState("10:00");
+
+  // Sync description when user loads
+  useEffect(() => {
+    if (user?.description !== undefined) {
+      setDescription(user.description || "");
+    }
+  }, [user]);
+
+  const fetchSlots = useCallback(async () => {
     if (!user) return;
     setLoading(true);
     setError("");
     try {
-      const today = new Date();
-      const base = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()));
-      base.setUTCDate(base.getUTCDate() + weekOffset * 7);
-      const weekStartStr = base.toISOString().slice(0, 10);
-      const res = await availabilityApi.getWeekly({ weekStart: weekStartStr });
-      setData(res);
-      // DO NOT call setToggles({}) here
+      const data = await getMyAvailability();
+      const mine = data.filter(
+        (s) => s.userId === user.id || s.mentorId === user.id
+      );
+      setSlots(mine);
     } catch (e) {
       setError(e.message || "Failed to load availability");
     } finally {
       setLoading(false);
     }
-  }, [weekOffset, user?.id]);
+  }, [user]);
 
   useEffect(() => {
-    setToggles({});
-  }, [weekOffset]);
+    fetchSlots();
+  }, [fetchSlots]);
 
-  useEffect(() => {
-    if (user) fetchWeekly();
-  }, [fetchWeekly]);
-
-  const isSlotEnabled = (dateStr, hour) => {
-    const key = `${dateStr}-${hour}`;
-    if (toggles[key] !== undefined) return toggles[key];
-    const slots = data.availability[dateStr] || [];
-    const { startTime } = slotToUTC(dateStr, hour);
-    return slots.some((s) => s.startTime.slice(0, 13) === startTime.slice(0, 13));
-  };
-
-  const isSlotDisabled = (dateStr, hour) => {
-    if (isPastDate(dateStr)) return true;
-    const utcTodayStr = new Date().toISOString().slice(0, 10);
-    if (dateStr === utcTodayStr) {
-      const { startTime } = slotToUTC(dateStr, hour);
-      return isPastDateTime(startTime);
-    }
-    return false;
-  };
-
-  const toggleSlot = (dateStr, hour) => {
-    if (isSlotDisabled(dateStr, hour)) return;
-    const key = `${dateStr}-${hour}`;
-    setToggles((prev) => ({ ...prev, [key]: !isSlotEnabled(dateStr, hour) }));
-  };
-
-  const saveBatch = async () => {
-    setSaving(true);
-    setError("");
-    const slots = [];
-    data.dates.forEach((dateStr) => {
-      HOURS.forEach((hour) => {
-        const key = `${dateStr}-${hour}`;
-        if (toggles[key] === undefined) return;
-        const enabled = toggles[key];
-        const { startTime, endTime } = slotToUTC(dateStr, hour);
-        slots.push({
-          date: dateStr,
-          startTime,
-          endTime,
-          enabled,
-        });
-      });
-    });
-    if (slots.length === 0) {
-      setSaving(false);
+  const handleAdd = async (e) => {
+    e.preventDefault();
+    if (!date || !startTime || !endTime) {
+      setError("Please fill in all fields");
       return;
     }
-    try {
-      await availabilityApi.saveBatch(slots);
-      await fetchWeekly();
-      setToggles({});
-    } catch (e) {
-      setError(e.message || "Failed to save");
-    } finally {
-      setSaving(false);
+    if (startTime >= endTime) {
+      setError("End time must be after start time");
+      return;
     }
-  };
-
-  const hasChanges = Object.keys(toggles).length > 0;
-
-  // Visible 7-day window: always today + weekOffset * 7, forward only
-  const buildGridDates = () => {
-    const today = new Date();
-    const start = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()));
-    start.setUTCDate(start.getUTCDate() + weekOffset * 7);
-    const days = [];
-    for (let i = 0; i < 7; i += 1) {
-      const d = new Date(start);
-      d.setUTCDate(start.getUTCDate() + i);
-      days.push(d.toISOString().slice(0, 10));
-    }
-    return days;
-  };
-
-  const gridDates = buildGridDates();
-  const gridStart = gridDates[0];
-
-  const prevWeek = () => {
-    if (weekOffset === 0) return; // do not navigate into the past
-    setWeekOffset((prev) => Math.max(0, prev - 1));
-  };
-  const nextWeek = () => {
-    setWeekOffset((prev) => prev + 1);
-  };
-
-  const weekMin = gridDates[0] || "";
-  const weekMax = gridDates[6] || "";
-
-  const isSelectorSlotDisabled =
-    selectorDate !== "" && isSlotDisabled(selectorDate, selectorHour);
-
-  const confirmSelectorSlot = async () => {
-    if (!selectorDate || isSelectorSlotDisabled) return;
-
-    const { startTime, endTime } = slotToUTC(selectorDate, selectorHour);
-
     setSaving(true);
     setError("");
+    setSuccess("");
     try {
-      await availabilityApi.saveBatch([
-        {
-          date: selectorDate,
-          startTime,
-          endTime,
-          enabled: true,
-        },
-      ]);
-      await fetchWeekly();
+      const tzOffset = displayTimezone === "IST" ? "+05:30" : "+00:00";
+      await addAvailability({
+        date: date,
+        startTime: `${date}T${startTime}:00${tzOffset}`,
+        endTime: `${date}T${endTime}:00${tzOffset}`,
+        timezone: displayTimezone,
+      });
+      setSuccess("Availability added!");
+      setDate("");
+      setStartTime("09:00");
+      setEndTime("10:00");
+      await fetchSlots();
+      setTimeout(() => setSuccess(""), 3000);
     } catch (e) {
       setError(e.message || "Failed to save");
     } finally {
@@ -177,196 +106,226 @@ export default function AvailabilityDashboard({ role = "USER" }) {
     }
   };
 
-  const cancelChanges = () => {
-    setToggles({});
+  const handleDelete = async (id) => {
+    setError("");
+    try {
+      await deleteAvailability(id);
+      setSlots((prev) => prev.filter((s) => s.id !== id));
+    } catch (e) {
+      setError(e.message || "Failed to delete");
+    }
   };
 
-  const formatTimeOptionLabel = (utcHourIndex) => {
-    const startISO = new Date(Date.UTC(2000, 0, 1, utcHourIndex, 0)).toISOString();
-    const endISO = new Date(Date.UTC(2000, 0, 1, utcHourIndex + 1, 0)).toISOString();
-    const start = formatTimeLocal(startISO, displayTimezone);
-    const end = formatTimeLocal(endISO, displayTimezone);
-    return formatTimeRange(`${start} – ${end}`);
+  const handleSaveDescription = async () => {
+    setSavingDesc(true);
+    setError("");
+    try {
+      await updateMyDescription(user.id, description);
+      setEditingDesc(false);
+      setSuccess("Description updated!");
+      setTimeout(() => setSuccess(""), 3000);
+    } catch (e) {
+      setError(e.message || "Failed to update description");
+    } finally {
+      setSavingDesc(false);
+    }
   };
 
   const heading = ROLE_HEADINGS[role] ?? ROLE_HEADINGS.USER;
+  const today = new Date().toISOString().slice(0, 10);
 
   return (
     <div className="space-y-6">
       <header className="space-y-1">
         <h1 className="text-2xl font-semibold text-white">{heading}</h1>
-        <p className="text-slate-400 font-medium">Manage your availability.</p>
+        <p className="text-slate-400">Manage your availability.</p>
       </header>
 
       {error && (
-        <div className="text-red-400 text-sm font-medium bg-red-500/10 border border-red-500/30 rounded-lg px-4 py-2">
+        <div className="text-red-400 text-sm bg-red-500/10 border border-red-500/30 rounded-lg px-4 py-2">
           {error}
         </div>
       )}
+      {success && (
+        <div className="text-green-400 text-sm bg-green-500/10 border border-green-500/30 rounded-lg px-4 py-2">
+          {success}
+        </div>
+      )}
 
-      <section className="w-full rounded-2xl bg-slate-900 border border-slate-800 p-4">
-        <div className="flex flex-col gap-4 md:flex-row md:items-end md:gap-4">
-          <div className="w-full md:w-40">
-            <label className="block text-sm font-medium text-slate-400 mb-1.5">Timezone</label>
+      {/* Profile / Description */}
+      <section className="rounded-2xl bg-slate-900 border border-slate-800 p-6">
+        <div className="flex items-center justify-between mb-3">
+          <h2 className="text-lg font-semibold text-white">My Profile</h2>
+          {!editingDesc && (
+            <button
+              type="button"
+              onClick={() => setEditingDesc(true)}
+              className="text-xs text-blue-400 hover:text-blue-300 underline"
+            >
+              Edit
+            </button>
+          )}
+        </div>
+
+        <div className="space-y-2 mb-3">
+          <p className="text-slate-400 text-xs">
+            Email: <span className="text-white">{user?.email}</span>
+          </p>
+          <p className="text-slate-400 text-xs">
+            Role: <span className="text-white">{user?.role}</span>
+          </p>
+          {user?.tags?.length > 0 && (
+            <div className="flex flex-wrap gap-1 mt-1">
+              {user.tags.map((tag) => (
+                <span
+                  key={tag}
+                  className="px-2 py-0.5 rounded-full bg-blue-600/20 border border-blue-500/30 text-blue-300 text-xs"
+                >
+                  {tag}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {editingDesc ? (
+          <div className="space-y-2">
+            <label className="block text-xs text-slate-400">
+              Description
+            </label>
+            <textarea
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              rows={3}
+              placeholder="Tell mentors about yourself, your goals, background..."
+              className="w-full rounded-lg bg-slate-950 border border-slate-800 text-white px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+            />
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={handleSaveDescription}
+                disabled={savingDesc}
+                className="rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white px-4 py-1.5 text-sm transition"
+              >
+                {savingDesc ? "Saving..." : "Save"}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingDesc(false);
+                  setDescription(user?.description || "");
+                }}
+                className="rounded-lg border border-slate-600 bg-slate-800 text-slate-300 px-4 py-1.5 text-sm hover:bg-slate-700 transition"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        ) : (
+          <p className="text-slate-300 text-sm">
+            {description ? description : (
+              <span className="text-slate-500 italic">
+                No description yet. Click Edit to add one.
+              </span>
+            )}
+          </p>
+        )}
+      </section>
+
+      {/* Add availability form */}
+      <section className="rounded-2xl bg-slate-900 border border-slate-800 p-6">
+        <h2 className="text-lg font-semibold text-white mb-4">Add Availability</h2>
+        <form onSubmit={handleAdd} className="flex flex-col gap-4 md:flex-row md:items-end md:flex-wrap">
+          <div>
+            <label className="block text-sm text-slate-400 mb-1">Timezone</label>
             <select
               value={displayTimezone}
               onChange={(e) => setDisplayTimezone(e.target.value)}
-              className="w-full rounded-lg bg-slate-950 border border-slate-800 text-white font-medium px-3 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+              className="rounded-lg bg-slate-950 border border-slate-800 text-white px-3 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500"
             >
               {TIMEZONE_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
+                <option key={opt.value} value={opt.value}>{opt.label}</option>
               ))}
             </select>
           </div>
-          <div className="w-full md:w-40">
-            <label className="block text-sm font-medium text-slate-400 mb-1.5">Date</label>
+
+          <div>
+            <label className="block text-sm text-slate-400 mb-1">Date</label>
             <input
               type="date"
-              value={selectorDate}
-              min={weekMin}
-              max={weekMax}
-              onChange={(e) => setSelectorDate(e.target.value)}
-              className="w-full rounded-lg bg-slate-950 border border-slate-800 text-white font-medium px-3 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent [color-scheme:dark] appearance-none"
+              value={date}
+              min={today}
+              onChange={(e) => setDate(e.target.value)}
+              required
+              className="rounded-lg bg-slate-950 border border-slate-800 text-white px-3 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500 [color-scheme:dark]"
             />
           </div>
-          <div className="w-full md:w-52">
-            <label className="block text-sm font-medium text-slate-400 mb-1.5">Time</label>
-            <select
-              value={selectorHour}
-              onChange={(e) => setSelectorHour(Number(e.target.value))}
-              className="w-full rounded-lg bg-slate-950 border border-slate-800 text-white font-medium px-3 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent max-h-[12rem] overflow-y-auto"
-            >
-              {HOURS.map((utcHourIndex) => {
-                const disabled = selectorDate ? isSlotDisabled(selectorDate, utcHourIndex) : false;
-                return (
-                  <option key={utcHourIndex} value={utcHourIndex} disabled={disabled}>
-                    {formatTimeOptionLabel(utcHourIndex)}
-                  </option>
-                );
-              })}
-            </select>
+
+          <div>
+            <label className="block text-sm text-slate-400 mb-1">Start Time</label>
+            <input
+              type="time"
+              value={startTime}
+              onChange={(e) => setStartTime(e.target.value)}
+              required
+              className="rounded-lg bg-slate-950 border border-slate-800 text-white px-3 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500 [color-scheme:dark]"
+            />
           </div>
+
+          <div>
+            <label className="block text-sm text-slate-400 mb-1">End Time</label>
+            <input
+              type="time"
+              value={endTime}
+              onChange={(e) => setEndTime(e.target.value)}
+              required
+              className="rounded-lg bg-slate-950 border border-slate-800 text-white px-3 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500 [color-scheme:dark]"
+            />
+          </div>
+
           <button
-            type="button"
-            onClick={confirmSelectorSlot}
-            disabled={!selectorDate || isSelectorSlotDisabled || saving}
-            className="rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium px-6 py-2.5 transition disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
+            type="submit"
+            disabled={saving}
+            className="rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium px-6 py-2 transition disabled:opacity-50"
           >
-            {saving ? "Saving..." : "Confirm / Save"}
+            {saving ? "Saving..." : "Add Slot"}
           </button>
-        </div>
+        </form>
       </section>
 
-      <section className="rounded-2xl bg-slate-900 border border-slate-800 overflow-hidden p-6">
-        <div className="mb-4 flex items-start justify-between gap-4">
-          <div>
-            <h2 className="text-lg font-semibold text-white">Your availability</h2>
-            <p className="text-slate-400 font-medium text-sm mt-0.5">
-              Click slots to toggle availability. Save when done.
-            </p>
+      {/* Existing availability */}
+      <section className="rounded-2xl bg-slate-900 border border-slate-800 p-6">
+        <h2 className="text-lg font-semibold text-white mb-4">Your Availability</h2>
+        {loading ? (
+          <p className="text-slate-400">Loading...</p>
+        ) : slots.length === 0 ? (
+          <p className="text-slate-500">No availability added yet.</p>
+        ) : (
+          <div className="space-y-2">
+            {slots.map((slot) => (
+              <div
+                key={slot.id}
+                className="flex items-center justify-between rounded-lg bg-slate-800 border border-slate-700 px-4 py-3"
+              >
+                <div>
+                  <p className="text-white font-medium">
+                    {formatDisplay(slot.startTime, displayTimezone)}
+                  </p>
+                  <p className="text-slate-400 text-sm">
+                    to {formatDisplay(slot.endTime, displayTimezone)} · {slot.timezone}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleDelete(slot.id)}
+                  className="text-red-400 hover:text-red-300 text-sm font-medium transition"
+                >
+                  Delete
+                </button>
+              </div>
+            ))}
           </div>
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={cancelChanges}
-              disabled={!hasChanges}
-              className="rounded-lg border border-slate-600 bg-transparent text-slate-300 font-medium px-5 py-2.5 hover:bg-slate-800 hover:border-slate-500 transition disabled:opacity-50 disabled:cursor-not-allowed"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              onClick={saveBatch}
-              disabled={saving || !hasChanges}
-              className="rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium px-5 py-2.5 transition disabled:opacity-50 disabled:cursor-not-allowed"
-            >
-              {saving ? "Saving..." : "Save Availability"}
-            </button>
-          </div>
-        </div>
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-center gap-4 mb-6">
-          <button
-            type="button"
-            onClick={prevWeek}
-            disabled={weekOffset === 0}
-            className={`rounded-full w-9 h-9 flex items-center justify-center border border-slate-700 bg-slate-800/50 text-slate-300 font-medium transition shrink-0 ${
-              weekOffset === 0
-                ? "opacity-40 cursor-not-allowed"
-                : "hover:bg-slate-800 hover:border-slate-600"
-            }`}
-            aria-label="Previous week"
-          >
-            ←
-          </button>
-          <span className="text-slate-400 font-medium text-sm text-center">
-            Week of {formatDateLocal(gridStart, displayTimezone)}
-          </span>
-          <button
-            type="button"
-            onClick={nextWeek}
-            className="rounded-full w-9 h-9 flex items-center justify-center border border-slate-700 bg-slate-800/50 text-slate-300 font-medium hover:bg-slate-800 hover:border-slate-600 transition shrink-0"
-            aria-label="Next week"
-          >
-            →
-          </button>
-        </div>
-
-        <div className="overflow-x-auto -mx-1 max-h-[60vh] overflow-y-auto">
-          {loading ? (
-            <div className="p-12 text-center text-slate-400 font-medium">Loading...</div>
-          ) : (
-            <table className="w-full min-w-[800px] border-collapse">
-              <thead>
-                <tr className="border-b border-slate-800">
-                  <th className="text-left py-4 px-3 text-slate-400 font-medium text-sm w-28">Time</th>
-                  {gridDates.map((d) => (
-                    <th key={d} className="py-4 px-3 text-white font-medium text-sm">
-                      {formatDateLocal(d, displayTimezone)}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {HOURS.map((hour) => (
-                  <tr key={hour} className="border-b border-slate-800/80">
-                    <td className="py-2 px-3 text-slate-400 font-medium text-xs">
-                      {formatTimeOptionLabel(hour)}
-                    </td>
-                    {gridDates.map((dateStr) => {
-                      const enabled = isSlotEnabled(dateStr, hour);
-                      const disabled = isSlotDisabled(dateStr, hour);
-                      return (
-                        <td key={dateStr} className="p-2">
-                          <button
-                            type="button"
-                            onClick={() => toggleSlot(dateStr, hour)}
-                            disabled={disabled}
-                            className={`
-                              w-full py-2 rounded-lg border font-medium text-xs uppercase tracking-wide transition
-                              ${disabled
-                                ? "bg-slate-800/50 border-slate-800 cursor-not-allowed opacity-40 text-slate-500"
-                                : ""}
-                              ${!disabled && enabled
-                                ? "bg-blue-600 border-blue-600 text-white hover:bg-blue-500"
-                                : ""}
-                              ${!disabled && !enabled
-                                ? "bg-slate-800 border-slate-700 text-slate-500 hover:border-slate-600 hover:bg-slate-800/80"
-                                : ""}
-                            `}
-                          >
-                            {enabled ? "AVAILABLE" : "Off"}
-                          </button>
-                        </td>
-                      );
-                    })}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-        </div>
+        )}
       </section>
     </div>
   );
